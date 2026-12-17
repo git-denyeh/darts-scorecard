@@ -1,0 +1,232 @@
+name: Supabase keepalive
+
+# Read-only ping so the free Supabase project is not paused after 7 days
+# without API traffic. Success logs one line and does not open an issue.
+# A failed attempt waits 25s and retries once. If the retry fails, the job
+# fails and GitHub notifies the repository owner.
+#
+# Cron is UTC and does not follow daylight saving time.
+# 16:53 UTC on Monday and Thursday is about noon America/New_York:
+#   11:53 AM EST (UTC-5, winter)
+#   12:53 PM EDT (UTC-4, summer)
+#
+# Client values: vars.SUPABASE_URL and vars.SUPABASE_ANON_KEY when both are
+# set; otherwise the public anon client already in index.html
+# (TVYC_DB_URL / TVYC_DB_ANON). No repository secret is required.
+# Service-role keys, database URLs, and the Management API are never used.
+# Request: GET /rest/v1/seasons?select=id&limit=1. The response body is not logged.
+
+on:
+  schedule:
+    - cron: '53 16 * * 1,4'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keepalive:
+    name: Read seasons
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read-only seasons check
+        shell: bash
+        env:
+          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          cfg=$(mktemp)
+          body=$(mktemp)
+          err=$(mktemp)
+          meta=$(mktemp)
+          chmod 600 "$cfg" "$body" "$err" "$meta"
+          trap 'rm -f "$cfg" "$body" "$err" "$meta"' EXIT
+
+          python3 - "$cfg" "$meta" "$body" <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          cfg_path, meta_path, body_path = sys.argv[1:4]
+
+          def fail(msg):
+              sys.stderr.write("supabase keepalive: " + msg + "\n")
+              sys.exit(1)
+
+          def resolve_client():
+              url = (os.environ.get("SUPABASE_URL") or "").strip()
+              key = (os.environ.get("SUPABASE_ANON_KEY") or "").strip()
+              if bool(url) != bool(key):
+                  fail("set both SUPABASE_URL and SUPABASE_ANON_KEY, or neither")
+              if url:
+                  return url, key, "repository variables"
+              text = Path("index.html").read_text(encoding="utf-8")
+              urls = re.findall(r"(?m)^const TVYC_DB_URL = '([^']+)';\r?$", text)
+              keys = re.findall(r"(?m)^const TVYC_DB_ANON = '([^']+)';\r?$", text)
+              if len(urls) != 1 or len(keys) != 1:
+                  fail("expected exactly one public TVYC_DB_URL and TVYC_DB_ANON in index.html")
+              return urls[0].strip(), keys[0].strip(), "index.html"
+
+          def assert_public_anon(url, key):
+              parsed = urlparse(url)
+              host = parsed.hostname or ""
+              if (
+                  parsed.scheme != "https"
+                  or parsed.username
+                  or parsed.password
+                  or parsed.query
+                  or parsed.fragment
+                  or parsed.port not in (None, 443)
+                  or parsed.path not in ("", "/")
+                  or host != parsed.netloc
+                  or not host.endswith(".supabase.co")
+                  or host == ".supabase.co"
+              ):
+                  fail("URL must be https://<project-ref>.supabase.co with no userinfo, path, query, or fragment")
+              if any(c in key for c in " \t\r\n\"'"):
+                  fail("refusing key with unexpected characters")
+              parts = key.split(".")
+              if len(parts) != 3 or any(not part for part in parts):
+                  fail("refusing key that is not a JWT")
+              pad = "=" * (-len(parts[1]) % 4)
+              try:
+                  payload = json.loads(base64.urlsafe_b64decode(parts[1] + pad))
+              except Exception:
+                  fail("refusing key with an unreadable JWT payload")
+              if not isinstance(payload, dict) or payload.get("role") != "anon":
+                  fail("refusing key whose role is not the public anon role")
+              ref = payload.get("ref")
+              if not isinstance(ref, str) or host != ref + ".supabase.co":
+                  fail("refusing key that does not match the project host")
+              return url.rstrip("/") + "/rest/v1/seasons?select=id&limit=1"
+
+          def quote_config(value):
+              if any(c in value for c in "\"\n\r"):
+                  fail("refusing a curl config value that needs extra quoting")
+              return '"' + value + '"'
+
+          try:
+              url, key, client_from = resolve_client()
+              endpoint = assert_public_anon(url, key)
+              lines = [
+                  "silent",
+                  "show-error",
+                  "max-time = 20",
+                  "connect-timeout = 10",
+                  "output = " + quote_config(body_path),
+                  "write-out = \"%{http_code}\"",
+                  "header = " + quote_config("Accept: application/json"),
+                  "header = " + quote_config("apikey: " + key),
+                  "header = " + quote_config("Authorization: Bearer " + key),
+                  "url = " + quote_config(endpoint),
+              ]
+              Path(cfg_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+              os.chmod(cfg_path, 0o600)
+              Path(meta_path).write_text(client_from + "\n", encoding="utf-8")
+              if os.environ.get("GITHUB_ACTIONS") == "true":
+                  sys.stdout.write("::add-mask::" + key + "\n")
+          except SystemExit:
+              raise
+          except Exception:
+              fail("could not prepare the read-only check")
+          PY
+
+          client_from=$(tr -d '\r\n' <"$meta")
+          if [[ "$client_from" != "index.html" && "$client_from" != "repository variables" ]]; then
+            printf '%s\n' "supabase keepalive: unknown client source" >&2
+            exit 1
+          fi
+
+          do_request() {
+            local http rc parsed py_rc
+            : >"$body"
+            : >"$err"
+            set +e
+            http=$(curl --proto '=https' --proto-redir '=https' --config "$cfg" 2>"$err")
+            rc=$?
+            set -e
+            if [[ "$rc" -ne 0 ]]; then
+              python3 - "$err" "$rc" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          rc = sys.argv[2]
+          text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          text = re.sub(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[redacted]", text)
+          text = " ".join(text.split())
+          if re.search(r"(?i)apikey|authorization|bearer|eyJ", text):
+              print("curl failed (exit %s; details omitted)" % rc)
+          elif not text:
+              print("curl failed (exit %s)" % rc)
+          else:
+              text = re.sub(r"(?i)^curl:\s*(?:\(\d+\)\s*)?", "", text)
+              print("curl failed (exit %s): %s" % (rc, text[:240]))
+          PY
+              return 1
+            fi
+            if [[ ! "$http" =~ ^[0-9]{3}$ ]]; then
+              printf '%s\n' "curl returned an unreadable HTTP status"
+              return 1
+            fi
+            if [[ "$http" != "200" ]]; then
+              printf '%s\n' "HTTP $http"
+              return 1
+            fi
+            set +e
+            parsed=$(python3 - "$body" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          raw = Path(sys.argv[1]).read_bytes()
+          try:
+              data = json.loads(raw.decode("utf-8-sig"))
+          except (UnicodeDecodeError, json.JSONDecodeError):
+              print("HTTP 200 but response was not JSON")
+              sys.exit(1)
+          if not isinstance(data, list):
+              print("HTTP 200 but response was not a JSON array")
+              sys.exit(1)
+          if len(data) < 1:
+              print("HTTP 200 but response was an empty JSON array")
+              sys.exit(1)
+          if not isinstance(data[0], dict):
+              print("HTTP 200 but response was not a JSON array of rows")
+              sys.exit(1)
+          PY
+            )
+            py_rc=$?
+            set -e
+            if [[ "$py_rc" -ne 0 ]]; then
+              printf '%s\n' "${parsed:-HTTP 200 but response was not a non-empty JSON array}"
+              return 1
+            fi
+            return 0
+          }
+
+          if reason=$(do_request); then
+            printf '%s\n' "supabase keepalive ok (${client_from})"
+            exit 0
+          fi
+          reason=${reason:-unknown failure}
+          printf '%s\n' "supabase keepalive failed (${reason}); retrying once in 25s"
+          sleep 25
+          if reason=$(do_request); then
+            printf '%s\n' "supabase keepalive ok (${client_from})"
+            exit 0
+          fi
+          reason=${reason:-unknown failure}
+          printf '%s\n' "supabase keepalive failed after retry: ${reason}" >&2
+          exit 1
