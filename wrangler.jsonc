@@ -1,0 +1,16 @@
+{
+  // Static-site config for the existing darts-notion Worker.
+  // Main deploys with `npx wrangler deploy`, which generates this file only
+  // inside the build. Non-main branches run `npx wrangler versions upload`,
+  // which needs the file committed. `versions upload` does not replace the
+  // live deployment.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "darts-notion",
+  "compatibility_date": "2026-11-03",
+  "observability": {
+    "enabled": true
+  },
+  "assets": {
+    "directory": "."
+  }
+}
