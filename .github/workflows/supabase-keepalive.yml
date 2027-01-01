@@ -6,7 +6,7 @@ name: Supabase keepalive
 # fails and GitHub notifies the repository owner.
 #
 # Cron is UTC and does not follow daylight saving time.
-# 16:53 UTC on Monday and Thursday is about noon America/New_York:
+# 16:53 UTC every day is about noon America/New_York:
 #   11:53 AM EST (UTC-5, winter)
 #   12:53 PM EDT (UTC-4, summer)
 #
@@ -18,7 +18,7 @@ name: Supabase keepalive
 
 on:
   schedule:
-    - cron: '53 16 * * 1,4'
+    - cron: '53 16 * * *'
   workflow_dispatch:
 
 permissions:
